@@ -1,0 +1,16 @@
+name: guile-sandbox tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Guile
+        run: sudo apt-get update && sudo apt-get install -y guile-3.0 guile-3.0-dev
+      - name: Build and test
+        working-directory: guile-sandbox
+        run: make check

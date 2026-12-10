@@ -1,14 +1,6 @@
-.venv/
-*.pyc
-__pycache__/
-instance/
-.cache/
-.pytest_cache/
-.coverage
-htmlcov/
-dist/
-build/
-*.egg-info/
-.idea/
-*.swp
-*~
+# Compiled Guile modules
+guile-sandbox/build/
+*.go
+
+# SRFI-64 test logs
+*.log

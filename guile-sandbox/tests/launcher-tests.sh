@@ -1,0 +1,52 @@
+#!/bin/sh
+# Tests for bin/guile-sandbox: the process-level limits and clean start.
+set -u
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+sandbox="$here/bin/guile-sandbox"
+pass=0
+fail=0
+
+check() {
+    name=$1 input=$2 expected=$3
+    out=$(printf '%s\n' "$input" | "$sandbox" 2>&1)
+    if printf '%s' "$out" | grep -qF -- "$expected"; then
+        pass=$((pass + 1))
+    else
+        fail=$((fail + 1))
+        printf 'FAIL: %s\n  expected: %s\n  output:\n%s\n' "$name" "$expected" "$out"
+    fi
+}
+
+check "starts and evaluates" "(+ 40 2)" "42"
+check "banner" "" "sandbox"
+check "huge single allocation is a recoverable error" \
+    "(begin (make-vector 200000000 0) 1)
+(+ 1 1)" "Out of memory"
+check "session survives huge allocation" \
+    "(begin (make-vector 200000000 0) 1)
+(display \"still-alive\")" "still-alive"
+check "environment is not inherited" "(getenv \"HOME\")" "Unbound variable"
+SANDY_TIME_LIMIT=0.3 check "time limit is configurable" "(sleep 5)
+(display \"done\")" "done"
+
+# Idle timeout: keep stdin open but silent.
+out=$( (sleep 3) | SANDY_IDLE_SECONDS=1 "$sandbox" 2>&1 )
+if printf '%s' "$out" | grep -qF "Idle too long"; then
+    pass=$((pass + 1))
+else
+    fail=$((fail + 1)); printf 'FAIL: idle timeout\n%s\n' "$out"
+fi
+
+# Session wall-clock limit: the session is killed even while active.
+start=$(date +%s)
+(while :; do echo '(+ 1 1)'; sleep 0.2; done) | SANDY_SESSION_SECONDS=2 "$sandbox" >/dev/null 2>&1
+elapsed=$(( $(date +%s) - start ))
+if [ "$elapsed" -le 5 ]; then
+    pass=$((pass + 1))
+else
+    fail=$((fail + 1)); printf 'FAIL: session limit (ran %ss)\n' "$elapsed"
+fi
+
+printf 'launcher tests: %d passed, %d failed\n' "$pass" "$fail"
+[ "$fail" -eq 0 ]
