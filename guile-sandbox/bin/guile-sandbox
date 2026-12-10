@@ -1,0 +1,141 @@
+#!/bin/sh
+# guile-sandbox -- start one sandboxed Guile REPL session on stdin/stdout.
+#
+# This is the command a web terminal (ttyd, etc.) runs once per
+# connection.  It adds hard, process-level limits around the Scheme-level
+# sandbox in (sandy repl), so that anything the sandbox cannot interrupt
+# (a long-running C primitive, a huge single allocation) can only ever
+# take down this one session.
+#
+# Configuration comes from the server's environment; none of it is
+# passed through to Guile, which starts with an empty environment.
+#
+#   SANDY_TIME_LIMIT        wall-clock seconds per evaluation   (2)
+#   SANDY_ALLOCATION_LIMIT  bytes allocated per evaluation      (67108864)
+#   SANDY_HEAP_MAX          GC heap ceiling, libgc syntax       (256M)
+#   SANDY_ADDRESS_SPACE_KB  ulimit -v for the process           (2097152)
+#   SANDY_CPU_SECONDS       total CPU seconds per session       (300)
+#   SANDY_SESSION_SECONDS   wall-clock seconds per session      (1800)
+#   SANDY_IDLE_SECONDS      seconds without input before exit   (600)
+#   SANDY_JAIL              "bwrap" to run Guile inside a        (none)
+#                           bubblewrap jail: no network, its own
+#                           PID/IPC/UTS namespaces, and only /usr
+#                           and the sandbox files visible
+#   GUILE                   guile executable                    (guile)
+
+set -eu
+
+here=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+guile=$(command -v "${GUILE:-guile}") || {
+    echo "guile-sandbox: guile not found" >&2
+    exit 1
+}
+# Resolve symlinks (e.g. /usr/bin/guile -> /etc/alternatives/...): the
+# jail, if used, does not show /etc.
+guile=$(readlink -f "$guile")
+
+time_limit=${SANDY_TIME_LIMIT:-2}
+allocation_limit=${SANDY_ALLOCATION_LIMIT:-67108864}
+heap_max=${SANDY_HEAP_MAX:-256M}
+address_space_kb=${SANDY_ADDRESS_SPACE_KB:-2097152}
+cpu_seconds=${SANDY_CPU_SECONDS:-300}
+session_seconds=${SANDY_SESSION_SECONDS:-1800}
+idle_seconds=${SANDY_IDLE_SECONDS:-600}
+
+# libgc's warnings ("Out of Memory! Trying to continue", missing /proc)
+# would otherwise appear in the user's terminal; GC_LOG_FILE below
+# sends them to /dev/null.  Guile itself reports the errors that matter.
+
+# Hard per-process limits.
+ulimit -c 0                     # no core dumps
+ulimit -f 0                     # cannot create non-empty files
+ulimit -t "$cpu_seconds"        # total CPU time
+ulimit -v "$address_space_kb"   # address space; the GC heap max is lower,
+                                # so normal exhaustion is a catchable error
+
+# If memory runs short, the kernel should kill sessions before the
+# terminal server that hosts them.  Raising one's own score needs no
+# privilege; failure (e.g. no /proc) is harmless.
+echo 1000 > /proc/self/oom_score_adj 2>/dev/null || true
+
+# Build the command from the inside out in "$@": Guile, then
+# (optionally) the jail, then the clean environment.
+set -- "$guile" --no-auto-compile -q -L "$here/module"
+# Use precompiled modules when `make' has been run.
+if [ -d "$here/build" ]; then
+    set -- "$@" -C "$here/build"
+fi
+set -- "$@" \
+    -c '((@ (sandy repl) main) (command-line))' \
+    --time-limit "$time_limit" \
+    --allocation-limit "$allocation_limit" \
+    --idle-timeout "$idle_seconds"
+
+case ${SANDY_JAIL:-} in
+    '' | none)
+        ;;
+    bwrap)
+        # The jail sees /usr (merged-/usr layout, so /bin and /lib are
+        # symlinks into it) and the sandbox files, all read-only, plus a
+        # minimal /dev.  There is no /proc: Guile does not need it, and
+        # Docker forbids mounting a fresh one.  (libgc reads it for CPU
+        # count and stack bounds; GC_NPROCS below and its fallback stack
+        # probe cover that.)  --unshare-all removes the
+        # network and gives it its own PID, IPC, UTS and cgroup views.
+        # --new-session is deliberately not used: it would detach Guile
+        # from the terminal, and Ctrl-C would stop working.
+        jail="bwrap --unshare-all --die-with-parent --cap-drop ALL
+              --hostname sandbox
+              --ro-bind /usr /usr
+              --symlink usr/bin /bin --symlink usr/lib /lib"
+        [ -d /usr/lib64 ] && jail="$jail --symlink usr/lib64 /lib64"
+        [ -f /etc/ld.so.cache ] && jail="$jail --ro-bind /etc/ld.so.cache /etc/ld.so.cache"
+        # shellcheck disable=SC2086  # $jail is a word list on purpose
+        set -- $jail --ro-bind "$here" "$here" --dev /dev \
+            --chdir / -- "$@"
+        ;;
+    *)
+        echo "guile-sandbox: unknown SANDY_JAIL value: $SANDY_JAIL" >&2
+        exit 1
+        ;;
+esac
+
+set -- env -i \
+    PATH=/usr/bin:/bin \
+    LANG=C.UTF-8 \
+    TERM="${TERM:-dumb}" \
+    HOME=/nonexistent \
+    GUILE_AUTO_COMPILE=0 \
+    GC_MAXIMUM_HEAP_SIZE="$heap_max" \
+    GC_MARKERS=1 \
+    GC_NPROCS=1 \
+    GC_LOG_FILE=/dev/null \
+    "$@"
+
+# Keyboard signals go to every process in the terminal's foreground
+# group, wrappers included.  Ignore them here; the setting is inherited
+# across exec, so `env' and `bwrap' survive Ctrl-C (an outer bwrap dying
+# would take the jailed Guile with it), Ctrl-\ cannot kill or core the
+# session, and Ctrl-Z cannot freeze it with no shell to resume it.
+# Guile installs its own SIGINT handler, so Ctrl-C still interrupts it.
+trap '' INT QUIT TSTP
+
+# Session wall-clock limit.  A watchdog in the background kills this
+# process (Guile, or the outer bwrap, after the exec below) at the
+# deadline, and exits early once the session is over.  `timeout' is not
+# used: it forwards every signal it gets to its child, so each Ctrl-C
+# would reach Guile twice.  The watchdog's descriptors are detached from
+# the terminal so it never holds the session's pty open.
+session_pid=$$
+(
+    deadline=$(( $(date +%s) + session_seconds ))
+    while kill -0 "$session_pid" 2>/dev/null; do
+        if [ "$(date +%s)" -ge "$deadline" ]; then
+            kill -KILL "$session_pid" 2>/dev/null
+            exit 0
+        fi
+        sleep 2
+    done
+) </dev/null >/dev/null 2>&1 &
+
+exec "$@"

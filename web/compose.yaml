@@ -1,0 +1,67 @@
+# Guile sandbox web terminal.
+#
+#   docker compose -f web/compose.yaml up --build
+#   then open http://localhost:8080/
+#
+# Two containers:
+#   sandbox  ttyd plus one guile-sandbox process per connection.  It has
+#            no network at all; ttyd listens on a Unix socket in a
+#            volume shared with the proxy.
+#   proxy    nginx: the only container with a published port.  Adds
+#            per-IP connection limits and security headers.
+
+name: guile-web-sandbox
+
+services:
+  sandbox:
+    build:
+      context: ..
+      dockerfile: web/Dockerfile
+    image: guile-web-sandbox
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    # Worst case is SANDY_MAX_CLIENTS sessions each at SANDY_HEAP_MAX
+    # (plus Guile's own overhead), so keep these in proportion.
+    mem_limit: 4g
+    memswap_limit: 4g
+    cpus: 2
+    pids_limit: 128
+    ulimits:
+      nofile: 1024
+    environment:
+      TTYD_SOCKET: /run/ttyd/ttyd.sock
+      SANDY_MAX_CLIENTS: "10"
+      SANDY_TIME_LIMIT: "2"
+      SANDY_HEAP_MAX: "256M"
+      SANDY_SESSION_SECONDS: "1800"
+      SANDY_IDLE_SECONDS: "600"
+    volumes:
+      - ttyd-socket:/run/ttyd
+    restart: unless-stopped
+
+  proxy:
+    image: nginxinc/nginx-unprivileged:1.27-alpine
+    depends_on: [sandbox]
+    # The ttyd socket is mode 0660, group "sandy" (gid 10001 in the
+    # sandbox image); joining that group is all the proxy needs.
+    group_add: ["10001"]
+    ports:
+      - "8080:8080"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    pids_limit: 64
+    tmpfs:
+      - /tmp
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+      - ttyd-socket:/run/ttyd:ro
+    restart: unless-stopped
+
+volumes:
+  ttyd-socket:
