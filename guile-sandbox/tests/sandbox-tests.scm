@@ -146,6 +146,16 @@
   (test-output "session continues after overlong input"
                (string-append "(quote " (make-string 100000 #\a) ")\n(+ 4 4)\n")
                "8")
+  (test-assert "many return values share one output budget"
+    (let ((out (run "(let ((s (make-string 1000 #\\x))) (apply values (make-list 1000 s)))\n"
+                    #:max-output 5000)))
+      (and (< (string-length out) 6000)
+           (contains? out "truncated"))))
+  (test-assert "blank lines count against the input limit"
+    (contains? (run (string-append "(" (make-string 15 #\a) "\n"
+                                   (make-string 50 #\newline))
+                    #:max-input 20)
+               "Input too long"))
   (test-output "overlong input is discarded"
                (string-append "(quote " (make-string 100000 #\a) ")\n")
                "Input too long")

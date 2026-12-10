@@ -47,6 +47,15 @@ else
     fail=$((fail + 1)); printf 'FAIL: idle timeout\n%s\n' "$out"
 fi
 
+# Idle means no input: typing a multi-line expression slowly, a line
+# every 0.6 s for 3 s, must not count as idle with a 1 s timeout.
+out=$( (printf '(+ 1\n'; for n in 2 3 4 5; do sleep 0.6; printf '%s\n' "$n"; done
+        sleep 0.6; printf ')\n') | SANDY_IDLE_SECONDS=1 "$sandbox" 2>&1 )
+case $out in
+    *"sandbox> 15"*) pass=$((pass + 1)) ;;
+    *) fail=$((fail + 1)); printf 'FAIL: idle timer reset by input\n%s\n' "$out" ;;
+esac
+
 # Session wall-clock limit: the session is killed even while active.
 start=$(date +%s)
 # The feeder stops when the session is gone (echo fails) and after 100

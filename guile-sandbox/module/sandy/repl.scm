@@ -41,6 +41,7 @@
   #:use-module (ice-9 sandbox)
   #:use-module (ice-9 getopt-long)
   #:use-module (ice-9 match)
+  #:use-module ((srfi srfi-1) #:select (remove))
   #:use-module (ice-9 textual-ports)
   #:export (run-sandbox-repl
             sandbox-transcript
@@ -192,8 +193,10 @@ the whole line is consumed first, so its rest is not read as new input."
       (cond
        ((eof-object? c)
         (if (null? chars) c (list->string (reverse chars))))
-       ((char=? c #\newline)
+       ((and (char=? c #\newline) (< n limit))
         (list->string (reverse (cons c chars))))
+       ((char=? c #\newline)           ; the newline itself is over the limit
+        (throw 'sandy-input-too-long limit))
        ((not (permitted-input-char? c))
         (discard-rest-of-line port)
         (throw 'sandy-bad-input c))
@@ -274,10 +277,18 @@ timer uses SIGALRM, as does the evaluation time limit."
       (unless (string-suffix? "\n" text)
         (show "\n"))))
 
-  (define (show-value v)
-    (unless (unspecified? v)
-      (show (render v write max-output time-limit allocation-limit))
-      (show "\n")))
+  ;; All values of one evaluation are rendered together, so they share
+  ;; one output budget: returning many values cannot multiply it.
+  (define (show-values vals)
+    (let ((vals (remove unspecified? vals)))
+      (unless (null? vals)
+        (show (render vals
+                      (lambda (vals port)
+                        (for-each (lambda (v) (write v port) (newline port))
+                                  vals))
+                      max-output time-limit allocation-limit))
+        (unless (zero? (port-column output))
+          (show "\n")))))
 
   ;; Parse the next expression from PENDING, reading more lines until
   ;; one is complete.  `dynamic-wind' cancels the idle alarm however
@@ -312,6 +323,8 @@ timer uses SIGALRM, as does the evaluation time limit."
                         (call-with-input-string text read)))
                      (else
                       (set! pending (string-append pending line))
+                      ;; Input arrived: the idle timer starts over.
+                      (when idle-timeout (alarm idle-timeout))
                       (loop)))))))))
       (lambda ()
         (when idle-timeout (alarm 0))
@@ -367,7 +380,7 @@ No files, processes, network, or host modules.  Ctrl-D or (quit) exits.~%"
     (catch #t
       (lambda ()
         (call-with-values (lambda () (evaluate expr))
-          (lambda vals (for-each show-value vals)))
+          (lambda vals (show-values vals)))
         #t)
       (lambda (key . args)
         (cond

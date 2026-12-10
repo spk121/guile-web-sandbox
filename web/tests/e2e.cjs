@@ -22,6 +22,9 @@ function check(name, ok, detail = '') {
 // buffer, which ttyd exposes as window.term.
 async function screenText(page) {
   return page.evaluate(() => {
+    // ttyd creates the terminal after fetching its token, which can be
+    // after the page has loaded; until then there is no text.
+    if (!window.term) return '';
     const buf = window.term.buffer.active;
     const lines = [];
     for (let i = 0; i < buf.length; i++) {
