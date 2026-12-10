@@ -50,6 +50,8 @@ characters.  WRITER is called as (WRITER OBJ PORT) under the limits."
   (let ((out (open-output-string))
         (room max-chars)
         (tag (make-prompt-tag "render")))
+    ;; Keep what fits in ROOM, then abort to TAG: stopping early (not
+    ;; just discarding) is what bounds circular or endless output.
     (define (emit str)
       (let ((len (string-length str)))
         (if (<= len room)
@@ -57,12 +59,16 @@ characters.  WRITER is called as (WRITER OBJ PORT) under the limits."
             (begin
               (display (substring str 0 room) out)
               (abort-to-prompt tag)))))
+    ;; Soft-port slots: write-char, write-string, flush, read, close.
+    ;; Unbuffered, so EMIT can cut off at exactly MAX-CHARS.
     (define port
       (let ((p (make-soft-port (vector (lambda (c) (emit (string c)))
                                        emit #f #f #f)
                                "w")))
         (setvbuf p 'none)
         p))
+    ;; The prompt handles truncation and `catch' handles limits or
+    ;; errors while printing; either way the caller gets a string.
     (catch #t
       (lambda ()
         (call-with-prompt tag
@@ -82,6 +88,8 @@ characters.  WRITER is called as (WRITER OBJ PORT) under the limits."
 ;;; Error messages
 
 (define (write-error port key args)
+  ;; Short wording for the sandbox's own limit errors, Guile's standard
+  ;; formatting otherwise.  Always called inside `render'.
   (match (cons key args)
     (('limit-exceeded _ (? string? msg) . _)
      (format port ";;; ~a; evaluation abandoned.~%" msg))
@@ -99,6 +107,8 @@ characters.  WRITER is called as (WRITER OBJ PORT) under the limits."
   "Return two values: an input port reading from IN, and a procedure
 (ARMED? BOOL).  While armed, the port throws `sandy-input-too-long' once
 more than MAX-CHARS characters have been read since it was armed."
+  ;; Armed only while reading an expression, so error handlers can
+  ;; skip the rest of an overlong line without tripping the limit.
   (let ((count 0) (armed #f))
     (values
      (make-soft-port
@@ -110,6 +120,7 @@ more than MAX-CHARS characters have been read since it was armed."
                     (throw 'sandy-input-too-long max-chars)))
                 (read-char in))
               #f
+              ;; Slot 5: characters readable without blocking.
               (lambda () (if (char-ready? in) 1 0)))
       "r")
      (lambda (on?)
@@ -118,6 +129,7 @@ more than MAX-CHARS characters have been read since it was armed."
 
 (define (skip-rest-of-line port)
   "Discard available input up to and including the next newline."
+  ;; Never block for more input: that would leave the user promptless.
   (let loop ()
     (when (char-ready? port)
       (let ((c (read-char port)))
@@ -135,6 +147,8 @@ more than MAX-CHARS characters have been read since it was armed."
 
 ;;; The loop
 
+;; Uninterned, so guest code cannot name it; only `quit' and `exit'
+;; (defined below in the guest module) can throw it.
 (define quit-key (make-symbol "sandy-quit"))
 
 (define* (run-sandbox-repl #:key
@@ -153,6 +167,8 @@ end of file, (quit), or IDLE-TIMEOUT seconds without input.  With
 HANDLE-SIGNALS?, Ctrl-C abandons the current input or evaluation instead
 of killing the process.  Set IDLE-TIMEOUT to #f to disable it; the idle
 timer uses SIGALRM, as does the evaluation time limit."
+  ;; One sandbox module per session, so definitions persist between
+  ;; evaluations but not between sessions.
   (define module (make-sandy-module))
   (define-values (reader arm-input-limit!) (make-counting-port input max-input))
 
@@ -173,12 +189,16 @@ timer uses SIGALRM, as does the evaluation time limit."
       (show (render v write max-output time-limit allocation-limit))
       (show "\n")))
 
+  ;; `dynamic-wind' cancels the idle alarm and disarms the input limit
+  ;; however the read ends, including read errors and Ctrl-C.
   (define (read-expression)
     (dynamic-wind
       (lambda ()
         (arm-input-limit! #t)
         (when idle-timeout (alarm idle-timeout)))
       (lambda ()
+        ;; The allocation limit also caps the stack, which bounds deeply
+        ;; nested input.  No time limit: waiting for the user is normal.
         (let ((expr (call-with-allocation-limit
                      allocation-limit
                      (lambda () (read reader))
@@ -190,6 +210,8 @@ timer uses SIGALRM, as does the evaluation time limit."
         (when idle-timeout (alarm 0))
         (arm-input-limit! #f))))
 
+  ;; The empty input string keeps guest `read-char' from consuming REPL
+  ;; input.  #:sever-module? #f keeps MODULE alive for the next round.
   (define (evaluate expr)
     (with-input-from-string ""
       (lambda ()
@@ -204,8 +226,12 @@ timer uses SIGALRM, as does the evaluation time limit."
   (module-define! module 'quit (lambda _ (throw quit-key)))
   (module-define! module 'exit (lambda _ (throw quit-key)))
 
+  ;; The handler runs as an async, so the throw lands in `read' or in
+  ;; guest code; both are caught and return to the prompt.
   (when handle-signals?
     (sigaction SIGINT (lambda (sig) (throw 'sandy-interrupt))))
+  ;; `eval-in-sandbox' borrows SIGALRM for its time limit and restores
+  ;; this handler; the idle alarm is always cancelled before evaluation.
   (when idle-timeout
     (sigaction SIGALRM
       (lambda (sig)
@@ -232,6 +258,9 @@ No files, processes, network, or host modules.  Ctrl-D or (quit) exits.~%"
          ((eq? key 'sandy-interrupt) (show "\n;;; Interrupted.\n") #t)
          (else (show-error key args) #t)))))
 
+  ;; Reading is caught separately from evaluation because read errors
+  ;; leave part of a line unread, which must be discarded.  The result
+  ;; is tagged (ok . datum) or (key . args) for `match'.
   (let loop ()
     (show prompt)
     (match (catch #t
@@ -283,6 +312,7 @@ OPTIONS are passed on to `run-sandbox-repl'."
 
 (define (main args)
   (let* ((opts (getopt-long args option-spec))
+         ;; A bad value comes from the server's configuration: stop.
          (num (lambda (name default)
                 (let ((v (option-ref opts name #f)))
                   (if v

@@ -47,6 +47,8 @@
 
 (define (remove-names bindings names)
   "Remove each symbol in NAMES from the import sets in BINDINGS."
+  ;; An import is NAME or (EXPORTED-NAME . NAME); match on the name the
+  ;; guest would see.
   (map (lambda (import-set)
          (cons (car import-set)
                (remove (lambda (import)
@@ -129,6 +131,9 @@
 
 (define (make-checked-datum->syntax module)
   (let ((name (module-name module)))
+    ;; `syntax-module' is the module an identifier's free references
+    ;; resolve in.  Identifiers the guest writes report the sandbox;
+    ;; ones introduced by (guile) macros report (guile) and are refused.
     (lambda (template datum . rest)
       (unless (equal? (syntax-module template) name)
         (syntax-violation 'datum->syntax
@@ -138,6 +143,8 @@
 
 (define (make-restricted-set! module)
   (define mod-name (module-name module))
+  ;; Runtime half of a top-level `set!'.  `module-local-variable' sees
+  ;; only the guest's own definitions, never imported bindings.
   (define (set-toplevel! name value)
     (let ((var (module-local-variable module name)))
       (unless (and var (variable-bound? var))
@@ -151,10 +158,12 @@
      (syntax-case form ()
        ((_ id value)
         (identifier? #'id)
+        ;; Ask the expander what ID refers to at this point in the code.
         (call-with-values (lambda () (syntax-local-binding #'id))
           (lambda (type info)
             (case type
               ((lexical)
+               ;; A local variable: Guile's own `set!' is safe here.
                #'(set! id value))
               ((global)
                ;; INFO is (NAME . MODULE-NAME): where the identifier
@@ -164,7 +173,10 @@
                (unless (equal? (cdr info) mod-name)
                  (syntax-violation 'set! "cannot set! a binding outside the sandbox"
                                    form #'id))
+               ;; Insert the procedure itself as a constant, so the
+               ;; expansion names nothing the guest could rebind.
                #`((quote #,set-toplevel!) (quote #,(datum->syntax #'id (car info))) value))
+              ;; Macros, pattern variables and the like.
               (else
                (syntax-violation 'set! "not a variable that can be set!"
                                  form #'id))))))
