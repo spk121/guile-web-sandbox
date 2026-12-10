@@ -1,16 +1,40 @@
-name: guile-sandbox tests
+name: tests
 
 on:
   push:
   pull_request:
 
 jobs:
-  test:
+  guile-sandbox:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Install Guile
-        run: sudo apt-get update && sudo apt-get install -y guile-3.0 guile-3.0-dev
+      - name: Install Guile and bubblewrap
+        run: sudo apt-get update && sudo apt-get install -y guile-3.0 guile-3.0-dev bubblewrap
       - name: Build and test
         working-directory: guile-sandbox
         run: make check
+      - name: Launcher tests inside the bubblewrap jail
+        working-directory: guile-sandbox
+        # Ubuntu's AppArmor may forbid unprivileged user namespaces on the
+        # runner; that is an environment limit, not a test failure.
+        run: |
+          if bwrap --ro-bind / / --unshare-all true 2>/dev/null; then
+            SANDY_JAIL=bwrap sh tests/launcher-tests.sh
+          else
+            echo "bubblewrap cannot create namespaces here; skipping"
+          fi
+
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Playwright with Chromium
+        run: |
+          npm install --no-save playwright
+          npx playwright install --with-deps chromium
+      - name: Build, start and test the stack
+        run: NODE_PATH="$PWD/node_modules" web/tests/run.sh

@@ -27,6 +27,15 @@ check "session survives huge allocation" \
     "(begin (make-vector 200000000 0) 1)
 (display \"still-alive\")" "still-alive"
 check "environment is not inherited" "(getenv \"HOME\")" "Unbound variable"
+# The launcher sets LANG=C.UTF-8.  If that locale were missing, Guile
+# would warn "failed to install locale" and fall back to ASCII.
+check "UTF-8 input and output" '(list (string-length "é€😀") "é€😀")' '(3 "é€😀")'
+out=$(printf '(+ 1 1)\n' | "$sandbox" 2>&1)
+case $out in
+    *"failed to install locale"*)
+        fail=$((fail + 1)); printf 'FAIL: locale warning at startup\n%s\n' "$out" ;;
+    *) pass=$((pass + 1)) ;;
+esac
 SANDY_TIME_LIMIT=0.3 check "time limit is configurable" "(sleep 5)
 (display \"done\")" "done"
 

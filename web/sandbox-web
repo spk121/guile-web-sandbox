@@ -1,0 +1,34 @@
+#!/bin/sh
+# sandbox-web -- container entrypoint: serve guile-sandbox with ttyd.
+#
+# Every browser connection gets its own guile-sandbox process.  Settings
+# come from the environment:
+#
+#   TTYD_SOCKET        listen on this Unix socket instead of TCP
+#   TTYD_PORT          TCP port when TTYD_SOCKET is unset        (7681)
+#   SANDY_MAX_CLIENTS  concurrent sessions                       (10)
+#   SANDY_*            per-session limits; see guile-sandbox/bin/guile-sandbox
+
+set -eu
+
+set -- ttyd \
+    --writable \
+    --max-clients "${SANDY_MAX_CLIENTS:-10}" \
+    --check-origin \
+    --ping-interval 30 \
+    --terminal-type xterm-256color \
+    -t titleFixed="Guile sandbox" \
+    -t disableLeaveAlert=true \
+    -t disableResizeOverlay=true \
+    -t fontSize=15
+
+if [ -n "${TTYD_SOCKET:-}" ]; then
+    # ttyd creates the socket with mode 0660, owned by this user's
+    # group; the proxy container joins that group to connect.
+    rm -f "$TTYD_SOCKET"
+    set -- "$@" --interface "$TTYD_SOCKET"
+else
+    set -- "$@" --port "${TTYD_PORT:-7681}"
+fi
+
+exec "$@" /opt/guile-sandbox/bin/guile-sandbox

@@ -17,9 +17,12 @@
 ;;; Every phase of the read-eval-print loop that touches guest-controlled
 ;;; data is bounded:
 ;;;
-;;;  read   at most MAX-INPUT characters per expression, under an
-;;;         allocation limit (which also bounds reader recursion);
-;;;         `#.' read-time evaluation is off.
+;;;  read   input is taken a line at a time; any line holding a
+;;;         character a terminal should not send (controls other than
+;;;         TAB and LF, other line endings, unassigned code points) is
+;;;         rejected.  At most MAX-INPUT characters may be pending, and
+;;;         parsing runs under an allocation limit (which also bounds
+;;;         reader recursion); `#.' read-time evaluation is off.
 ;;;  eval   in the session's sandbox module, under a wall-clock time
 ;;;         limit and an allocation limit.  The guest's current input
 ;;;         port is an empty string, so it cannot consume REPL input.
@@ -38,6 +41,7 @@
   #:use-module (ice-9 sandbox)
   #:use-module (ice-9 getopt-long)
   #:use-module (ice-9 match)
+  #:use-module (ice-9 textual-ports)
   #:export (run-sandbox-repl
             sandbox-transcript
             main))
@@ -80,6 +84,9 @@ characters.  WRITER is called as (WRITER OBJ PORT) under the limits."
           (lambda (k)
             (string-append (get-output-string out) " ...[output truncated]"))))
       (lambda (key . args)
+        ;; Ctrl-C can land while printing; let the REPL report it.
+        (when (eq? key 'sandy-interrupt)
+          (apply throw key args))
         (string-append (get-output-string out)
                        (if (eq? key 'limit-exceeded)
                            " ...[printing stopped: limit exceeded]"
@@ -102,48 +109,129 @@ characters.  WRITER is called as (WRITER OBJ PORT) under the limits."
      (print-exception port #f key args))))
 
 ;;; Bounded reading
+;;;
+;;; Input is collected a line at a time into a buffer of pending text,
+;;; and expressions are parsed out of that buffer.  The REPL never sits
+;;; in a blocking read on the terminal: it waits with `select', which a
+;;; signal interrupts, and then takes only characters already available.
+;;; Guile does not run signal handlers while a port operation is blocked,
+;;; so otherwise Ctrl-C and the idle alarm would wait for the next line
+;;; of input, and then throw that line away.
 
-(define (make-counting-port in max-chars)
-  "Return two values: an input port reading from IN, and a procedure
-(ARMED? BOOL).  While armed, the port throws `sandy-input-too-long' once
-more than MAX-CHARS characters have been read since it was armed."
-  ;; Armed only while reading an expression, so error handlers can
-  ;; skip the rest of an overlong line without tripping the limit.
-  (let ((count 0) (armed #f))
-    (values
-     (make-soft-port
-      (vector #f #f #f
-              (lambda ()
-                (when armed
-                  (set! count (+ count 1))
-                  (when (> count max-chars)
-                    (throw 'sandy-input-too-long max-chars)))
-                (read-char in))
-              #f
-              ;; Slot 5: characters readable without blocking.
-              (lambda () (if (char-ready? in) 1 0)))
-      "r")
-     (lambda (on?)
-       (set! count 0)
-       (set! armed on?)))))
+(define (wait-for-input port)
+  "Block until PORT has input or is at end of file, in a way that signal
+handlers can interrupt."
+  (when (and (file-port? port)          ; string ports never block
+             (not (char-ready? port)))  ; buffered input is ready now
+    ;; `select' lists PORT once it is readable, which includes end of
+    ;; file.  A signal makes it return early with nothing listed (or
+    ;; raise EINTR); the signal's handler runs then, and we wait again.
+    (let ((ready (catch 'system-error
+                   (lambda () (car (select (list port) '() '())))
+                   (const '()))))
+      (when (null? ready)
+        (wait-for-input port)))))
 
-(define (skip-rest-of-line port)
-  "Discard available input up to and including the next newline."
-  ;; Never block for more input: that would leave the user promptless.
+;; What a terminal can legitimately send us.  ttyd delivers Enter as CR
+;; and the pty's line discipline turns it into LF, so LF is the only
+;; line ending; CR, VT, FF, NEL (U+0085), LS (U+2028) and PS (U+2029)
+;; are refused, as are every other C0 control, DEL and all C1 controls.
+;; Characters with no Unicode assignment are refused, and so is U+FFFD,
+;; which is what invalid UTF-8 from the terminal decodes to.
+(define (permitted-input-char? c)
+  ;; A predicate rather than a precomputed char-set: subtracting from
+  ;; `char-set:designated' takes about a second per operation, which
+  ;; every session would pay at startup.
+  (let ((n (char->integer c)))
+    (or (char=? c #\tab)
+        (char=? c #\newline)
+        (and (>= n #x20)                        ; C0 controls
+             (not (= n #x7F))                   ; DEL
+             (not (<= #x80 n #x9F))             ; C1, incl. NEL
+             (not (memv n '(#x2028 #x2029 #xFFFD)))
+             (char-set-contains? char-set:designated c)))))
+
+(define (describe-rejected-char c)
+  "Name C for an `input rejected' message, e.g. \"U+001B (escape ...)\"."
+  (let ((n (char->integer c)))
+    (string-append
+     "U+" (string-pad (string-upcase (number->string n 16)) 4 #\0)
+     (cond
+      ((assv n '((#x0D . " (carriage return)")
+                 (#x0B . " (vertical tab)")
+                 (#x0C . " (form feed)")
+                 (#x1B . " (escape; arrow and function keys are not supported)")
+                 (#x7F . " (delete)")
+                 (#x85 . " (next line)")
+                 (#x2028 . " (line separator)")
+                 (#x2029 . " (paragraph separator)")
+                 (#xFFFD . " (invalid UTF-8, or a replacement character)")))
+       => cdr)
+      ((< n #x20) " (control character)")
+      ((<= #x80 n #x9F) " (C1 control character)")
+      ((not (char-set-contains? char-set:designated c)) " (unassigned code point)")
+      (else "")))))
+
+(define (discard-rest-of-line port)
+  "Read and drop characters up to and including the next newline."
   (let loop ()
-    (when (char-ready? port)
-      (let ((c (read-char port)))
-        (unless (or (eof-object? c) (char=? c #\newline))
-          (loop))))))
+    (wait-for-input port)
+    (let ((c (read-char port)))
+      (unless (or (eof-object? c) (char=? c #\newline))
+        (loop)))))
 
-(define (skip-to-end-of-line port)
-  "Consume trailing blanks and one newline, if already available."
-  (let loop ()
-    (when (char-ready? port)
-      (let ((c (peek-char port)))
-        (cond ((eof-object? c))
-              ((memv c '(#\space #\tab)) (read-char port) (loop))
-              ((char=? c #\newline) (read-char port)))))))
+(define (read-line-bounded port limit)
+  "Read one line from PORT, newline included, waiting interruptibly.
+Return the EOF object at end of file.  A line with a character failing
+`permitted-input-char?' throws `sandy-bad-input' with that character, and one
+longer than LIMIT characters throws `sandy-input-too-long'; either way
+the whole line is consumed first, so its rest is not read as new input."
+  (let loop ((chars '()) (n 0))
+    (wait-for-input port)
+    (let ((c (read-char port)))
+      (cond
+       ((eof-object? c)
+        (if (null? chars) c (list->string (reverse chars))))
+       ((char=? c #\newline)
+        (list->string (reverse (cons c chars))))
+       ((not (permitted-input-char? c))
+        (discard-rest-of-line port)
+        (throw 'sandy-bad-input c))
+       ((< n limit)
+        (loop (cons c chars) (+ n 1)))
+       (else
+        (discard-rest-of-line port)
+        (throw 'sandy-input-too-long limit))))))
+
+(define (incomplete-input? key args)
+  "Is (KEY . ARGS) the reader's complaint that its input ended early?"
+  ;; The reader has no distinct error for this, so match its messages:
+  ;; "unexpected end of input while ..." and "unterminated `#| ... |#'".
+  (match (cons key args)
+    (('read-error _ (? string? msg) . _)
+     (or (string-contains msg "unexpected end of input")
+         (string-contains msg "unterminated")))
+    (_ #f)))
+
+(define (parse-datum text)
+  "Try to read one datum from the start of TEXT.  Return three values:
+whether a datum was found, the datum, and the text after it.  When TEXT
+is only whitespace and comments, the remaining text is \"\"; when it
+stops partway through a datum, it is TEXT unchanged.  Syntax errors are
+thrown as usual."
+  (call-with-input-string text
+    (lambda (port)
+      (catch #t
+        (lambda ()
+          (let ((datum (read port)))
+            (if (eof-object? datum)
+                (values #f #f "")
+                (let ((rest (get-string-all port)))
+                  (values #t datum (if (eof-object? rest) "" rest))))))
+        (lambda (key . args)
+          (if (incomplete-input? key args)
+              (values #f #f text)
+              (apply throw key args)))))))
 
 ;;; The loop
 
@@ -170,7 +258,9 @@ timer uses SIGALRM, as does the evaluation time limit."
   ;; One sandbox module per session, so definitions persist between
   ;; evaluations but not between sessions.
   (define module (make-sandy-module))
-  (define-values (reader arm-input-limit!) (make-counting-port input max-input))
+  ;; Text entered but not yet evaluated: the rest of a line after an
+  ;; expression, or the start of an unfinished one.
+  (define pending "")
 
   (define (show str)
     (display str output)
@@ -189,26 +279,45 @@ timer uses SIGALRM, as does the evaluation time limit."
       (show (render v write max-output time-limit allocation-limit))
       (show "\n")))
 
-  ;; `dynamic-wind' cancels the idle alarm and disarms the input limit
-  ;; however the read ends, including read errors and Ctrl-C.
+  ;; Parse the next expression from PENDING, reading more lines until
+  ;; one is complete.  `dynamic-wind' cancels the idle alarm however
+  ;; this ends, including read errors and Ctrl-C.
   (define (read-expression)
     (dynamic-wind
       (lambda ()
-        (arm-input-limit! #t)
         (when idle-timeout (alarm idle-timeout)))
       (lambda ()
-        ;; The allocation limit also caps the stack, which bounds deeply
-        ;; nested input.  No time limit: waiting for the user is normal.
-        (let ((expr (call-with-allocation-limit
-                     allocation-limit
-                     (lambda () (read reader))
-                     (lambda () (throw 'sandy-input-too-long max-input)))))
-          (unless (eof-object? expr)
-            (skip-to-end-of-line reader))
-          expr))
+        (let loop ()
+          (call-with-values
+              (lambda ()
+                ;; The allocation limit also caps the stack, which
+                ;; bounds deeply nested input.
+                (call-with-allocation-limit
+                 allocation-limit
+                 (lambda () (parse-datum pending))
+                 (lambda () (throw 'sandy-input-too-long max-input))))
+            (lambda (found? datum rest)
+              (set! pending rest)
+              (if found?
+                  datum
+                  (let ((line (read-line-bounded
+                               input (- max-input (string-length pending)))))
+                    (cond
+                     ((eof-object? line)
+                      ;; End of input.  Reading what is left either
+                      ;; returns EOF or raises the reader's own error
+                      ;; for an unfinished expression.
+                      (let ((text pending))
+                        (set! pending "")
+                        (call-with-input-string text read)))
+                     (else
+                      (set! pending (string-append pending line))
+                      (loop)))))))))
       (lambda ()
         (when idle-timeout (alarm 0))
-        (arm-input-limit! #f))))
+        ;; The user's Enter left the terminal at column 0, though
+        ;; OUTPUT's column count still points after the prompt.
+        (set-port-column! output 0))))
 
   ;; The empty input string keeps guest `read-char' from consuming REPL
   ;; input.  #:sever-module? #f keeps MODULE alive for the next round.
@@ -222,6 +331,14 @@ timer uses SIGALRM, as does the evaluation time limit."
                              #:sever-module? #f
                              #:time-limit time-limit
                              #:allocation-limit allocation-limit))))))
+
+  ;; Decode the terminal as UTF-8 whatever the locale; invalid bytes
+  ;; become U+FFFD, which the input screen then refuses.
+  (when (file-port? input)
+    (set-port-encoding! input "UTF-8")
+    (set-port-conversion-strategy! input 'substitute))
+  (when (file-port? output)
+    (set-port-encoding! output "UTF-8"))
 
   (module-define! module 'quit (lambda _ (throw quit-key)))
   (module-define! module 'exit (lambda _ (throw quit-key)))
@@ -258,32 +375,55 @@ No files, processes, network, or host modules.  Ctrl-D or (quit) exits.~%"
          ((eq? key 'sandy-interrupt) (show "\n;;; Interrupted.\n") #t)
          (else (show-error key args) #t)))))
 
-  ;; Reading is caught separately from evaluation because read errors
-  ;; leave part of a line unread, which must be discarded.  The result
-  ;; is tagged (ok . datum) or (key . args) for `match'.
-  (let loop ()
-    (show prompt)
-    (match (catch #t
-             (lambda () (cons 'ok (read-expression)))
-             (lambda (key . args) (cons key args)))
-      (('ok . (? eof-object?))
-       (show "\n"))
-      (('ok . expr)
-       (when (eval-and-print expr)
-         (loop)))
-      (('sandy-input-too-long . _)
-       (skip-rest-of-line reader)
-       (show (format #f ";;; Input too long (limit ~a characters); discarded.\n"
-                     max-input))
-       (loop))
-      (('sandy-interrupt . _)
-       (skip-rest-of-line reader)
-       (show "\n;;; Interrupted.\n")
-       (loop))
-      ((key . args)
-       (skip-rest-of-line reader)
-       (show-error key args)
-       (loop)))))
+  ;; One prompt-read-eval-print cycle per iteration; returns when the
+  ;; session ends.  Reading is caught separately from evaluation because
+  ;; a failed read must also discard the pending text it choked on.  The
+  ;; read result is tagged (ok . datum) or (key . args) for `match'.
+  (define (session)
+    (let loop ()
+      ;; Start the prompt on a fresh line if guest output did not end one.
+      (unless (zero? (port-column output))
+        (newline output))
+      (show prompt)
+      (match (catch #t
+               (lambda () (cons 'ok (read-expression)))
+               (lambda (key . args) (cons key args)))
+        (('ok . (? eof-object?))
+         (show "\n"))
+        (('ok . expr)
+         (when (eval-and-print expr)
+           (loop)))
+        (('sandy-input-too-long . _)
+         (set! pending "")
+         (show (format #f ";;; Input too long (limit ~a characters); discarded.\n"
+                       max-input))
+         (loop))
+        (('sandy-bad-input c)
+         (set! pending "")
+         (show (string-append ";;; Input rejected: character "
+                              (describe-rejected-char c)
+                              " is not allowed; input discarded.\n"))
+         (loop))
+        (('sandy-interrupt . _)
+         (set! pending "")
+         (show "\n;;; Interrupted.\n")
+         (loop))
+        ((key . args)
+         (set! pending "")
+         (show-error key args)
+         (loop)))))
+
+  ;; Ctrl-C throws from wherever the REPL happens to be, including the
+  ;; moments between the guarded regions above (printing the prompt,
+  ;; say).  Catch it around the whole session and start a fresh prompt.
+  (let restart ()
+    (when (catch 'sandy-interrupt
+            (lambda () (session) #f)
+            (lambda _
+              (set! pending "")
+              (show "\n;;; Interrupted.\n")
+              #t))
+      (restart))))
 
 ;;; Testing helper
 

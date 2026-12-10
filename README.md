@@ -8,7 +8,7 @@ The project has two parts:
 | Directory | What it is | Status |
 |---|---|---|
 | [`guile-sandbox/`](guile-sandbox/) | A hardened Guile REPL: a curated sandbox environment, a bounded read-eval-print loop, and a launcher with process-level limits. Runs one session on stdin/stdout. | Working, with tests (`make check`) |
-| [`web/`](web/) | The public front end: a browser terminal (xterm.js via ttyd) in a locked-down container, with one `guile-sandbox` process per connection. | Planned |
+| [`web/`](web/) | The public front end: a browser terminal (xterm.js via ttyd) in a locked-down container with no network, behind an nginx proxy, with one `guile-sandbox` process per connection. | Working, with tests (`web/tests/run.sh`) |
 
 Try the REPL locally (needs Guile 3.0):
 
@@ -18,8 +18,17 @@ make check
 bin/guile-sandbox
 ```
 
+Or run the whole web service (needs Docker with the compose plugin):
+
+```
+docker compose -f web/compose.yaml up --build
+```
+
+then open http://localhost:8080/.
+
 See [`guile-sandbox/README.md`](guile-sandbox/README.md) for the
-security model.
+sandbox's security model and [`web/README.md`](web/README.md) for the
+container setup.
 
 ## History
 

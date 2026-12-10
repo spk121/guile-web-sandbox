@@ -157,6 +157,33 @@
                "end of input")
   (test-output "guest cannot read REPL input" "(read-char)\n(display \"next\")\n" "#<eof>"))
 
+;;; Input screening: only what a terminal legitimately sends.
+
+(test-group "input screening"
+  (define (line-with c)
+    (string-append "(display \"x" (string c) "y\")\n(+ 20 1)\n"))
+  (for-each
+   (lambda (c)
+     (let ((name (string-append "rejected: U+"
+                                (number->string (char->integer c) 16))))
+       (test-output name (line-with c) "Input rejected")
+       (test-no-output (string-append name " (not evaluated)") (line-with c) "xy")
+       (test-output (string-append name " (session continues)") (line-with c) "21")))
+   (list #\x0 #\x7 #\backspace #\xB #\xC #\return #\x1B #\delete
+         #\x80 #\x85 #\x9F #\x2028 #\x2029 #\xFFFD
+         #\x378 #\xFFFF #\x10FFFF))
+  (test-output "CRLF line ending is rejected" "(+ 1 2)\r\n(+ 20 1)\n" "Input rejected")
+  (test-output "rejection discards an unfinished expression"
+               (string-append "(+ 1\n" (string #\x1B) "[A 2)\n(+ 20 1)\n")
+               "21")
+  (test-output "tab is allowed" "(+\t1\t2)\n" "3")
+  (test-output "non-ASCII text is allowed"
+               (string-append "(string-length \"" (string #\x1F600 #\x20AC #\xE9) "\")\n")
+               "3")
+  (test-output "private-use characters are designated, so allowed"
+               (string-append "(string-length \"" (string #\xE000) "\")\n")
+               "1"))
+
 (define failures (test-runner-fail-count (test-runner-current)))
 (test-end "sandy")
 (exit (if (zero? failures) 0 1))

@@ -39,21 +39,35 @@ bin/guile-sandbox
 
 2. **The REPL** (`module/sandy/repl.scm`). Every step that handles
    guest-controlled data is bounded:
-   - **Read:** an input size cap and an allocation cap, with `#.`
-     evaluation off.
+   - **Read:** input is taken a line at a time and screened. A line is
+     rejected if it contains anything a terminal shouldn't send: C0
+     controls other than TAB and LF, DEL, C1 controls, line endings
+     other than LF (CR, VT, FF, NEL, LS, PS), code points not in
+     `char-set:designated`, or U+FFFD (which is what invalid UTF-8
+     decodes to). Pending input is capped in size, parsing runs under
+     an allocation cap, and `#.` evaluation is off.
    - **Eval:** wall-clock and allocation caps. The guest gets an empty
      input port, so it can't consume REPL input.
    - **Print:** results and error messages are cut off at a size cap and
      printed under the same limits.
 
    Ctrl-C abandons the current input or evaluation. An idle timeout
-   ends the session.
+   ends the session. The REPL never blocks inside a port read: it waits
+   with `select`, which signals interrupt, because Guile does not run
+   signal handlers during a blocked port operation.
 
 3. **The process** (`bin/guile-sandbox`). The launcher starts Guile with
    an empty environment, `-q --no-auto-compile`, a GC heap ceiling (so a
    huge allocation becomes a recoverable error), and `ulimit`s on CPU
-   time, address space, file size and core dumps. It also sets a
-   wall-clock limit on the whole session. These limits catch whatever
+   time, address space, file size and core dumps. A small watchdog
+   enforces a wall-clock limit on the whole session. Keyboard signals
+   are ignored outside Guile, so Ctrl-C can't kill the wrappers, and
+   Ctrl-Z can't freeze a session that has no shell to resume it.
+
+   With `SANDY_JAIL=bwrap`, Guile also runs in a bubblewrap jail. The
+   jail has no network and its own PID, IPC and UTS namespaces, and it
+   sees only `/usr`, the sandbox files and a minimal `/dev`. It has no
+   `/proc`; Guile doesn't need one. These limits catch whatever
    the Scheme-level limits cannot, such as a single long bignum
    operation in C. At worst, that session is killed.
 
@@ -74,9 +88,15 @@ None of them are passed on to Guile.
 | `SANDY_CPU_SECONDS` | CPU seconds per session | 300 |
 | `SANDY_SESSION_SECONDS` | wall-clock seconds per session | 1800 |
 | `SANDY_IDLE_SECONDS` | seconds without input before exit | 600 |
+| `SANDY_JAIL` | `bwrap` to run each session in a bubblewrap jail | none |
 
 Because of `ulimit -f 0`, stdout must be a terminal or a pipe, not a
 regular file.
+
+Guile runs with `LANG=C.UTF-8`, which glibc 2.35 and later provides
+without a `locales` package. A missing locale makes Guile warn "failed
+to install locale" and fall back to ASCII; the launcher tests check for
+this.
 
 ## Known limits and next steps
 
@@ -88,12 +108,14 @@ regular file.
   That only reaches whatever binding that macro's own expansion refers
   to; forging new names is blocked.
 - **No line editing.** There's no history or cursor movement beyond
-  what the terminal's line discipline provides.
+  what the terminal's line discipline provides. Arrow keys send escape
+  sequences, so a line containing one is rejected with a hint.
 - **Not yet available to guests:** records (`define-record-type`),
   `call/cc`, and other useful libraries. Each needs review before it's
   added.
 - **Planned: a minimal Guile build.** A Guile configured with
   `--disable-posix --disable-networking` would mean the dangerous
   primitives aren't in the binary at all.
-- **Planned: an OS-level jail per session** (bubblewrap or nsjail). See
+- **The jail needs relaxed seccomp under Docker.** Docker's default
+  seccomp profile blocks the namespace calls bubblewrap needs. See
   `../web/README.md`.
