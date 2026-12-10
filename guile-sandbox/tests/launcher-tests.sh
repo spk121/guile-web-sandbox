@@ -49,7 +49,13 @@ fi
 
 # Session wall-clock limit: the session is killed even while active.
 start=$(date +%s)
-(while :; do echo '(+ 1 1)'; sleep 0.2; done) | SANDY_SESSION_SECONDS=2 "$sandbox" >/dev/null 2>&1
+# The feeder stops when the session is gone (echo fails) and after 100
+# lines regardless: where SIGPIPE is ignored, as on GitHub's runners, a
+# plain `while :' loop would never end and would log "I/O error" forever.
+i=0
+while [ $i -lt 100 ] && echo '(+ 1 1)' 2>/dev/null; do
+    i=$((i + 1)); sleep 0.2
+done | SANDY_SESSION_SECONDS=2 "$sandbox" >/dev/null 2>&1
 elapsed=$(( $(date +%s) - start ))
 if [ "$elapsed" -le 5 ]; then
     pass=$((pass + 1))
