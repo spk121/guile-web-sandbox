@@ -39,6 +39,20 @@ esac
 SANDY_TIME_LIMIT=0.3 check "time limit is configurable" "(sleep 5)
 (display \"done\")" "done"
 
+# Guest side-effect output is capped per evaluation (SANDY_MAX_SIDE_OUTPUT):
+# a huge display is cut off with a notice, not streamed in full.
+SANDY_MAX_SIDE_OUTPUT=200 check "output cap announces truncation" \
+    "(begin (display (make-string 100000 #\\x)) 1)" "output truncated"
+out=$(printf '(begin (display (make-string 100000 #\\x)) 1)\n' \
+      | SANDY_MAX_SIDE_OUTPUT=200 SANDY_TIME_LIMIT=1 "$sandbox" 2>&1)
+n=$(printf '%s' "$out" | tr -d '\000' | wc -c)
+if [ "$n" -lt 2000 ]; then
+    pass=$((pass + 1))
+else
+    fail=$((fail + 1))
+    printf 'FAIL: output cap did not bound size (%s bytes)\n' "$n"
+fi
+
 # Idle timeout: keep stdin open but silent.
 out=$( (sleep 3) | SANDY_IDLE_SECONDS=1 "$sandbox" 2>&1 )
 if printf '%s' "$out" | grep -qF "Idle too long"; then

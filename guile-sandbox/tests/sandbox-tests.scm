@@ -143,6 +143,28 @@
   (test-assert "endless output is bounded by the time limit"
     (let ((out (run "(let lp () (display \"x\") (lp))\n" #:time-limit 0.2)))
       (contains? out "abandoned")))
+  (test-assert "guest side-effect output is capped per expression"
+    ;; Without the cap, a 0.2s display loop streams megabytes; the cap
+    ;; holds it to max-side-output plus a short notice.
+    (let ((out (run "(let lp () (display \"x\") (lp))\n"
+                    #:time-limit 0.2 #:max-side-output 100)))
+      (and (< (string-length out) 400)
+           (contains? out "output truncated"))))
+  (test-assert "output cap does not touch output within budget"
+    (let ((out (run "(begin (display \"hi\") (+ 1 2))\n" #:max-side-output 100)))
+      (and (contains? out "hi")
+           (contains? out "3")
+           (not (contains? out "truncated")))))
+  (test-assert "output cap resets between expressions"
+    ;; The second expression gets its own full budget, not the leftover.
+    ;; The distinctive return values (111, 222) also confirm that hitting
+    ;; the cap only drops output: evaluation runs on and still returns.
+    (let ((out (run (string-append "(begin (display (make-string 80 #\\a)) 111)\n"
+                                   "(begin (display (make-string 80 #\\b)) 222)\n")
+                    #:max-side-output 50)))
+      (and (= 2 (length (list-matches "truncated" out)))
+           (contains? out "111")
+           (contains? out "222"))))
   (test-output "session continues after overlong input"
                (string-append "(quote " (make-string 100000 #\a) ")\n(+ 4 4)\n")
                "8")

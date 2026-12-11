@@ -93,6 +93,52 @@ characters.  WRITER is called as (WRITER OBJ PORT) under the limits."
                            " ...[printing stopped: limit exceeded]"
                            " ...[unprintable]"))))))
 
+(define (make-capped-output-port target max-chars)
+  "Return an output port that forwards to TARGET until MAX-CHARS
+characters have been written, then prints a one-time notice to TARGET
+and silently drops the rest.  Guest `display'/`write'/`format' output
+goes through this, so a flood such as (let loop () (display \"x\") (loop))
+cannot stream unbounded data to the client; `render' separately bounds
+the printed return value.  The cap is per port, so the caller makes a
+fresh one for each evaluation."
+  (let ((room max-chars)
+        (capped? #f))
+    (define (announce-cap)
+      ;; Start the notice on its own line so it is not glued to guest
+      ;; output, and flush so the client sees it immediately.
+      (unless (zero? (port-column target)) (newline target))
+      (format target ";;; ...[output truncated: ~a-character limit reached]~%"
+              max-chars)
+      (force-output target))
+    (define (emit str)
+      (cond
+       (capped? *unspecified*)            ; already over the limit: drop
+       ((<= (string-length str) room)
+        (display str target)
+        (set! room (- room (string-length str))))
+       (else
+        ;; Write the part that still fits, then cap and announce once.
+        (when (positive? room)
+          (display (substring str 0 room) target)
+          (set! room 0))
+        (set! capped? #t)
+        (announce-cap))))
+    ;; Flush TARGET only while it is open: this soft port can outlive it
+    ;; (a test's string port is closed before this port is finalized),
+    ;; and `force-output' on a closed port would error.
+    (define (flush-target)
+      (unless (port-closed? target) (force-output target)))
+    (let ((p (make-soft-port
+              ;; write-char, write-string, flush, read (none), close.
+              (vector (lambda (c) (emit (string c)))
+                      emit
+                      flush-target
+                      #f
+                      flush-target)
+              "w")))
+      (setvbuf p 'none)
+      p)))
+
 ;;; Error messages
 
 (define (write-error port key args)
@@ -249,6 +295,7 @@ thrown as usual."
                            (allocation-limit (* 64 1024 1024))
                            (max-input 65536)
                            (max-output 16384)
+                           (max-side-output (* 64 1024))
                            (idle-timeout 600)
                            (prompt "sandbox> ")
                            (show-banner? #t)
@@ -335,15 +382,20 @@ timer uses SIGALRM, as does the evaluation time limit."
   ;; The empty input string keeps guest `read-char' from consuming REPL
   ;; input.  #:sever-module? #f keeps MODULE alive for the next round.
   (define (evaluate expr)
-    (with-input-from-string ""
-      (lambda ()
-        (with-output-to-port output
-          (lambda ()
-            (eval-in-sandbox expr
-                             #:module module
-                             #:sever-module? #f
-                             #:time-limit time-limit
-                             #:allocation-limit allocation-limit))))))
+    ;; A fresh cap per evaluation: the budget is per expression, so one
+    ;; expression's output cannot starve the next.  Guest side-effect
+    ;; output (display/write/format) is bounded here; the return value is
+    ;; bounded separately by `render' via MAX-OUTPUT.
+    (let ((capped (make-capped-output-port output max-side-output)))
+      (with-input-from-string ""
+        (lambda ()
+          (with-output-to-port capped
+            (lambda ()
+              (eval-in-sandbox expr
+                               #:module module
+                               #:sever-module? #f
+                               #:time-limit time-limit
+                               #:allocation-limit allocation-limit)))))))
 
   ;; Decode the terminal as UTF-8 whatever the locale; invalid bytes
   ;; become U+FFFD, which the input screen then refuses.
@@ -460,6 +512,7 @@ OPTIONS are passed on to `run-sandbox-repl'."
     (allocation-limit (value #t))
     (max-input (value #t))
     (max-output (value #t))
+    (max-side-output (value #t))
     (idle-timeout (value #t))
     (help (single-char #\h))))
 
@@ -476,12 +529,14 @@ OPTIONS are passed on to `run-sandbox-repl'."
                       default)))))
     (when (option-ref opts 'help #f)
       (display "usage: guile-sandbox [--time-limit SECS] [--allocation-limit BYTES]
-       [--max-input CHARS] [--max-output CHARS] [--idle-timeout SECS]\n")
+       [--max-input CHARS] [--max-output CHARS] [--max-side-output CHARS]
+       [--idle-timeout SECS]\n")
       (exit 0))
     (run-sandbox-repl #:time-limit (num 'time-limit 2)
                       #:allocation-limit (num 'allocation-limit (* 64 1024 1024))
                       #:max-input (num 'max-input 65536)
                       #:max-output (num 'max-output 16384)
+                      #:max-side-output (num 'max-side-output (* 64 1024))
                       #:idle-timeout (let ((t (num 'idle-timeout 600)))
                                        (and (positive? t) t)))))
 
