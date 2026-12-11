@@ -157,10 +157,14 @@
            (not (contains? out "truncated")))))
   (test-assert "output cap resets between expressions"
     ;; The second expression gets its own full budget, not the leftover.
-    (let ((out (run (string-append "(begin (display (make-string 80 #\\a)) 1)\n"
-                                   "(begin (display (make-string 80 #\\b)) 2)\n")
+    ;; The distinctive return values (111, 222) also confirm that hitting
+    ;; the cap only drops output: evaluation runs on and still returns.
+    (let ((out (run (string-append "(begin (display (make-string 80 #\\a)) 111)\n"
+                                   "(begin (display (make-string 80 #\\b)) 222)\n")
                     #:max-side-output 50)))
-      (= 2 (length (list-matches "truncated" out)))))
+      (and (= 2 (length (list-matches "truncated" out)))
+           (contains? out "111")
+           (contains? out "222"))))
   (test-output "session continues after overlong input"
                (string-append "(quote " (make-string 100000 #\a) ")\n(+ 4 4)\n")
                "8")
