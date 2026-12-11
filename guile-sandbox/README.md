@@ -47,9 +47,14 @@ bin/guile-sandbox
      decodes to). Pending input is capped in size, parsing runs under
      an allocation cap, and `#.` evaluation is off.
    - **Eval:** wall-clock and allocation caps. The guest gets an empty
-     input port, so it can't consume REPL input.
-   - **Print:** results and error messages are cut off at a size cap and
-     printed under the same limits.
+     input port, so it can't consume REPL input. Its own
+     `display`/`write`/`format` output is capped per evaluation
+     (`SANDY_MAX_SIDE_OUTPUT`), so a tight print loop can't stream
+     unbounded data to the client before the time limit fires; past the
+     cap, output is dropped with a one-line notice.
+   - **Print:** the printed return value and error messages are cut off
+     at a separate size cap (`--max-output`) and printed under the same
+     limits.
 
    Ctrl-C abandons the current input or evaluation. An idle timeout
    ends the session. The REPL never blocks inside a port read: it waits
@@ -83,6 +88,7 @@ None of them are passed on to Guile.
 |---|---|---|
 | `SANDY_TIME_LIMIT` | wall-clock seconds per evaluation | 2 |
 | `SANDY_ALLOCATION_LIMIT` | bytes allocated per evaluation | 64 MiB |
+| `SANDY_MAX_SIDE_OUTPUT` | characters of guest output per evaluation | 64 KiB |
 | `SANDY_HEAP_MAX` | GC heap ceiling (`GC_MAXIMUM_HEAP_SIZE`) | 256M |
 | `SANDY_ADDRESS_SPACE_KB` | `ulimit -v` | 2 GiB |
 | `SANDY_CPU_SECONDS` | CPU seconds per session | 300 |

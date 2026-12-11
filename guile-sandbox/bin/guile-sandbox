@@ -12,6 +12,7 @@
 #
 #   SANDY_TIME_LIMIT        wall-clock seconds per evaluation   (2)
 #   SANDY_ALLOCATION_LIMIT  bytes allocated per evaluation      (67108864)
+#   SANDY_MAX_SIDE_OUTPUT   chars of guest output per evaluation (65536)
 #   SANDY_HEAP_MAX          GC heap ceiling, libgc syntax       (256M)
 #   SANDY_ADDRESS_SPACE_KB  ulimit -v for the process           (2097152)
 #   SANDY_CPU_SECONDS       total CPU seconds per session       (300)
@@ -36,6 +37,7 @@ guile=$(readlink -f "$guile")
 
 time_limit=${SANDY_TIME_LIMIT:-2}
 allocation_limit=${SANDY_ALLOCATION_LIMIT:-67108864}
+max_side_output=${SANDY_MAX_SIDE_OUTPUT:-65536}
 heap_max=${SANDY_HEAP_MAX:-256M}
 address_space_kb=${SANDY_ADDRESS_SPACE_KB:-2097152}
 cpu_seconds=${SANDY_CPU_SECONDS:-300}
@@ -69,6 +71,7 @@ set -- "$@" \
     -c '((@ (sandy repl) main) (command-line))' \
     --time-limit "$time_limit" \
     --allocation-limit "$allocation_limit" \
+    --max-side-output "$max_side_output" \
     --idle-timeout "$idle_seconds"
 
 case ${SANDY_JAIL:-} in
